@@ -1,14 +1,25 @@
 from __future__ import annotations
 
 import argparse
+import curses
 import os
+import re
+import sys
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
 from typing import Iterable
 
 from langchain_community.retrievers import ArxivRetriever
 from langchain_core.documents import Document
 from langchain_core.output_parsers import StrOutputParser
 from langchain_core.prompts import ChatPromptTemplate
-from langchain_openai import ChatOpenAI
+from langchain_google_genai import ChatGoogleGenerativeAI
+
+
+ENV_FILE = Path(".env")
 
 
 QUERY_PROMPT = ChatPromptTemplate.from_messages(
@@ -43,11 +54,31 @@ SUMMARY_PROMPT = ChatPromptTemplate.from_messages(
 )
 
 
-def require_openai_key() -> None:
-    if not os.environ.get("OPENAI_API_KEY"):
+@dataclass
+class ArxivSearchResult:
+    topic: str
+    query: str
+    docs: list[Document]
+    summary: str
+
+
+def load_local_env(path: Path = ENV_FILE) -> None:
+    if not path.exists():
+        return
+
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
+
+
+def require_google_key() -> None:
+    if not os.environ.get("GOOGLE_API_KEY"):
         raise SystemExit(
-            "Missing OPENAI_API_KEY. Set it first, for example:\n"
-            'export OPENAI_API_KEY="your-api-key"'
+            "Missing GOOGLE_API_KEY. Set it first, for example:\n"
+            'export GOOGLE_API_KEY="your-api-key"'
         )
 
 
@@ -73,12 +104,54 @@ def format_docs(docs: Iterable[Document]) -> str:
     return "\n\n".join(formatted)
 
 
-def build_llm(model: str, temperature: float) -> ChatOpenAI:
-    return ChatOpenAI(model=model, temperature=temperature)
+def metadata_value(doc: Document, key: str, default: str = "Unknown") -> str:
+    value = doc.metadata.get(key)
+    if value is None or value == "":
+        return default
+    return str(value)
 
 
-def search_arxiv(topic: str, max_results: int, model: str) -> str:
-    require_openai_key()
+def paper_title(doc: Document) -> str:
+    return metadata_value(doc, "Title", "Untitled paper")
+
+
+def paper_authors(doc: Document) -> str:
+    return metadata_value(doc, "Authors", "Unknown authors")
+
+
+def paper_entry_id(doc: Document) -> str:
+    return metadata_value(doc, "Entry ID", "")
+
+
+def paper_pdf_url(doc: Document) -> str:
+    entry_id = paper_entry_id(doc)
+    if not entry_id:
+        return ""
+
+    if "/abs/" in entry_id:
+        return entry_id.replace("/abs/", "/pdf/") + ".pdf"
+    if entry_id.startswith("http://arxiv.org/") or entry_id.startswith(
+        "https://arxiv.org/"
+    ):
+        return entry_id.rstrip("/") + ".pdf"
+    return f"https://arxiv.org/pdf/{entry_id}.pdf"
+
+
+def safe_filename(value: str, max_length: int = 120) -> str:
+    cleaned = re.sub(r"[^\w\s.-]", "", value, flags=re.ASCII)
+    cleaned = re.sub(r"\s+", "_", cleaned.strip())
+    if not cleaned:
+        cleaned = "paper"
+    return cleaned[:max_length].strip("._")
+
+
+def build_llm(model: str, temperature: float) -> ChatGoogleGenerativeAI:
+    return ChatGoogleGenerativeAI(model=model, temperature=temperature)
+
+
+def search_arxiv(topic: str, max_results: int, model: str) -> ArxivSearchResult:
+    load_local_env()
+    require_google_key()
 
     llm = build_llm(model=model, temperature=0)
     query_chain = QUERY_PROMPT | llm | StrOutputParser()
@@ -92,7 +165,12 @@ def search_arxiv(topic: str, max_results: int, model: str) -> str:
     docs = retriever.invoke(query)
 
     if not docs:
-        return f"No arXiv papers found for query: {query}"
+        return ArxivSearchResult(
+            topic=topic,
+            query=query,
+            docs=[],
+            summary=f"No arXiv papers found for query: {query}",
+        )
 
     summary_chain = SUMMARY_PROMPT | llm | StrOutputParser()
     summary = summary_chain.invoke(
@@ -102,12 +180,168 @@ def search_arxiv(topic: str, max_results: int, model: str) -> str:
             "papers": format_docs(docs),
         }
     )
-    return f"arXiv query: {query}\n\n{summary}"
+    return ArxivSearchResult(topic=topic, query=query, docs=docs, summary=summary)
+
+
+def choose_papers_interactive(docs: list[Document]) -> set[int]:
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        return choose_papers_by_number(docs)
+
+    def run(stdscr: curses.window) -> set[int]:
+        curses.curs_set(0)
+        current = 0
+        selected: set[int] = set()
+
+        while True:
+            stdscr.erase()
+            height, width = stdscr.getmaxyx()
+            header = "Up/down: move | Enter: select | d: download selected | q: quit"
+            stdscr.addnstr(0, 0, header, width - 1, curses.A_BOLD)
+
+            visible_height = max(1, height - 3)
+            start = max(0, min(current - visible_height + 1, len(docs) - visible_height))
+            end = min(len(docs), start + visible_height)
+
+            for row, index in enumerate(range(start, end), start=2):
+                doc = docs[index]
+                marker = "[x]" if index in selected else "[ ]"
+                prefix = ">" if index == current else " "
+                title = paper_title(doc)
+                authors = paper_authors(doc)
+                line = f"{prefix} {marker} {index + 1}. {title} | {authors}"
+                attr = curses.A_REVERSE if index == current else curses.A_NORMAL
+                stdscr.addnstr(row, 0, line, width - 1, attr)
+
+            footer = f"Selected: {len(selected)}"
+            stdscr.addnstr(height - 1, 0, footer, width - 1)
+            stdscr.refresh()
+
+            key = stdscr.getch()
+            if key == curses.KEY_UP:
+                current = max(0, current - 1)
+            elif key == curses.KEY_DOWN:
+                current = min(len(docs) - 1, current + 1)
+            elif key in (curses.KEY_ENTER, 10, 13):
+                if current in selected:
+                    selected.remove(current)
+                else:
+                    selected.add(current)
+            elif key in (ord("d"), ord("D")):
+                return selected
+            elif key in (ord("q"), ord("Q"), 27):
+                return set()
+
+    try:
+        return curses.wrapper(run)
+    except curses.error:
+        return choose_papers_by_number(docs)
+
+
+def choose_papers_by_number(docs: list[Document]) -> set[int]:
+    print("\nSelect papers to download by number, separated by commas.")
+    print("Leave empty to skip downloading.\n")
+    for index, doc in enumerate(docs, start=1):
+        print(f"{index}. {paper_title(doc)}")
+        print(f"   {paper_authors(doc)}")
+
+    try:
+        raw = input("\nPapers to download: ").strip()
+    except EOFError:
+        return set()
+    if not raw:
+        return set()
+
+    selected: set[int] = set()
+    for part in raw.split(","):
+        try:
+            number = int(part.strip())
+        except ValueError:
+            continue
+        if 1 <= number <= len(docs):
+            selected.add(number - 1)
+    return selected
+
+
+def write_search_markdown(
+    output_dir: Path, result: ArxivSearchResult, selected_docs: list[Document]
+) -> None:
+    lines = [
+        "# arXiv Search",
+        "",
+        f"Search time: {datetime.now().isoformat(timespec='seconds')}",
+        "",
+        "## Prompt",
+        "",
+        result.topic,
+        "",
+        "## arXiv Query",
+        "",
+        result.query,
+        "",
+        "## Selected Papers",
+        "",
+    ]
+
+    for index, doc in enumerate(selected_docs, start=1):
+        lines.extend(
+            [
+                f"### {index}. {paper_title(doc)}",
+                "",
+                f"- Authors: {paper_authors(doc)}",
+                f"- Published: {metadata_value(doc, 'Published')}",
+                f"- arXiv: {paper_entry_id(doc) or 'Unknown'}",
+                f"- PDF: {paper_pdf_url(doc) or 'Unknown'}",
+                "",
+            ]
+        )
+
+    (output_dir / "search_prompt.md").write_text("\n".join(lines), encoding="utf-8")
+
+
+def download_pdf(doc: Document, output_dir: Path, index: int) -> Path:
+    pdf_url = paper_pdf_url(doc)
+    if not pdf_url:
+        raise ValueError(f"No PDF URL found for {paper_title(doc)}")
+
+    filename = f"{index:02d}_{safe_filename(paper_title(doc))}.pdf"
+    output_path = output_dir / filename
+
+    request = urllib.request.Request(
+        pdf_url,
+        headers={"User-Agent": "arxiv-gemini-search/1.0"},
+    )
+    with urllib.request.urlopen(request, timeout=60) as response:
+        output_path.write_bytes(response.read())
+    return output_path
+
+
+def download_selected_papers(result: ArxivSearchResult, selected: set[int]) -> Path | None:
+    if not selected:
+        print("\nNo papers selected for download.")
+        return None
+
+    timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    output_dir = Path("PDFs") / timestamp
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    selected_docs = [result.docs[index] for index in sorted(selected)]
+    write_search_markdown(output_dir, result, selected_docs)
+
+    print(f"\nDownloading {len(selected_docs)} paper(s) to {output_dir}...\n")
+    for download_index, doc in enumerate(selected_docs, start=1):
+        try:
+            output_path = download_pdf(doc, output_dir, download_index)
+            print(f"Downloaded: {output_path.name}")
+        except (urllib.error.URLError, TimeoutError, ValueError) as error:
+            print(f"Failed: {paper_title(doc)} ({error})")
+
+    return output_dir
 
 
 def parse_args() -> argparse.Namespace:
+    load_local_env()
     parser = argparse.ArgumentParser(
-        description="Search arXiv papers from a user prompt using LangChain and ChatGPT."
+        description="Search arXiv papers from a user prompt using LangChain and Gemini."
     )
     parser.add_argument(
         "prompt",
@@ -122,8 +356,8 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--model",
-        default="gpt-4.1-mini",
-        help="OpenAI chat model to use.",
+        default=os.environ.get("GEMINI_MODEL", "gemini-2.5-flash"),
+        help="Gemini chat model to use.",
     )
     return parser.parse_args()
 
@@ -137,7 +371,16 @@ def main() -> None:
     if not topic:
         raise SystemExit("Please provide a research topic.")
 
-    print(search_arxiv(topic=topic, max_results=args.max_results, model=args.model))
+    result = search_arxiv(topic=topic, max_results=args.max_results, model=args.model)
+    print(f"arXiv query: {result.query}\n\n{result.summary}")
+
+    if not result.docs:
+        return
+
+    selected = choose_papers_interactive(result.docs)
+    output_dir = download_selected_papers(result, selected)
+    if output_dir:
+        print(f"\nDone. Files saved in: {output_dir}")
 
 
 if __name__ == "__main__":
