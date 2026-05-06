@@ -2,3 +2,5 @@ __pycache__/
 .venv/
 .env
 PDFs/
+config.toml
+*.local.toml
