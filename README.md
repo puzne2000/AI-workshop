@@ -28,7 +28,19 @@ python arxiv_chatgpt_search.py
 With a prompt:
 
 ```bash
-python arxiv_chatgpt_search.py "diffusion models for medical image segmentation" --max-results 5
+python arxiv_chatgpt_search.py --prompt "diffusion models for medical image segmentation" --max-results 5
+```
+
+Headless without downloading:
+
+```bash
+python arxiv_chatgpt_search.py --prompt "diffusion models for medical image segmentation" --download none
+```
+
+Headless and download every result:
+
+```bash
+python arxiv_chatgpt_search.py --prompt "diffusion models for medical image segmentation" --download all
 ```
 
 After the papers are found, use the arrow keys to move through the list:

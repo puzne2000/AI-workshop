@@ -1,3 +1,29 @@
+"""Interactive arXiv paper search and downloader using LangChain + Gemini.
+
+Usage:
+    python arxiv_chatgpt_search.py
+
+    The program asks for a research prompt, searches arXiv, summarizes the
+    results with Gemini, and opens an interactive picker. Use the arrow keys
+    to move between papers, Enter to select papers, and d to download selected
+    PDFs.
+
+Headless usage:
+    python arxiv_chatgpt_search.py --prompt "diffusion models for medical imaging" --download none
+    python arxiv_chatgpt_search.py --prompt "graph neural networks" --max-results 10 --download all
+
+Configuration:
+    Put credentials and defaults in a local .env file:
+
+    GOOGLE_API_KEY=your-api-key
+    GEMINI_MODEL=gemini-2.5-flash
+
+Output:
+    Selected PDFs are saved to PDFs/YYYY-MM-DD_HH-MM-SS/. The same folder also
+    gets search_prompt.md with the searched prompt, generated arXiv query, and
+    selected paper metadata.
+"""
+
 from __future__ import annotations
 
 import argparse
@@ -10,55 +36,20 @@ import urllib.request
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Iterable
+from typing import Any, Iterable, TYPE_CHECKING
 
-from langchain_community.retrievers import ArxivRetriever
-from langchain_core.documents import Document
-from langchain_core.output_parsers import StrOutputParser
-from langchain_core.prompts import ChatPromptTemplate
-from langchain_google_genai import ChatGoogleGenerativeAI
+if TYPE_CHECKING:
+    from langchain_core.documents import Document
 
 
 ENV_FILE = Path(".env")
-
-
-QUERY_PROMPT = ChatPromptTemplate.from_messages(
-    [
-        (
-            "system",
-            "You write concise arXiv search queries. Return only the query text.",
-        ),
-        (
-            "human",
-            "Create an arXiv search query for this research topic:\n\n{topic}",
-        ),
-    ]
-)
-
-SUMMARY_PROMPT = ChatPromptTemplate.from_messages(
-    [
-        (
-            "system",
-            "You are a research assistant. Summarize arXiv search results clearly "
-            "and point out why each paper may be relevant.",
-        ),
-        (
-            "human",
-            "User topic:\n{topic}\n\n"
-            "arXiv search query:\n{query}\n\n"
-            "Papers:\n{papers}\n\n"
-            "Return a short ranked list. For each paper include title, authors, "
-            "year/date if available, arXiv link if available, and a relevance note.",
-        ),
-    ]
-)
 
 
 @dataclass
 class ArxivSearchResult:
     topic: str
     query: str
-    docs: list[Document]
+    docs: list["Document"]
     summary: str
 
 
@@ -92,7 +83,7 @@ def format_metadata(metadata: dict) -> str:
     return "\n".join(f"{label}: {value}" for label, value in fields if value)
 
 
-def format_docs(docs: Iterable[Document]) -> str:
+def format_docs(docs: Iterable["Document"]) -> str:
     formatted = []
     for index, doc in enumerate(docs, start=1):
         excerpt = doc.page_content.strip().replace("\n", " ")
@@ -104,26 +95,26 @@ def format_docs(docs: Iterable[Document]) -> str:
     return "\n\n".join(formatted)
 
 
-def metadata_value(doc: Document, key: str, default: str = "Unknown") -> str:
+def metadata_value(doc: "Document", key: str, default: str = "Unknown") -> str:
     value = doc.metadata.get(key)
     if value is None or value == "":
         return default
     return str(value)
 
 
-def paper_title(doc: Document) -> str:
+def paper_title(doc: "Document") -> str:
     return metadata_value(doc, "Title", "Untitled paper")
 
 
-def paper_authors(doc: Document) -> str:
+def paper_authors(doc: "Document") -> str:
     return metadata_value(doc, "Authors", "Unknown authors")
 
 
-def paper_entry_id(doc: Document) -> str:
+def paper_entry_id(doc: "Document") -> str:
     return metadata_value(doc, "Entry ID", "")
 
 
-def paper_pdf_url(doc: Document) -> str:
+def paper_pdf_url(doc: "Document") -> str:
     entry_id = paper_entry_id(doc)
     if not entry_id:
         return ""
@@ -145,16 +136,52 @@ def safe_filename(value: str, max_length: int = 120) -> str:
     return cleaned[:max_length].strip("._")
 
 
-def build_llm(model: str, temperature: float) -> ChatGoogleGenerativeAI:
+def build_llm(model: str, temperature: float) -> Any:
+    from langchain_google_genai import ChatGoogleGenerativeAI
+
     return ChatGoogleGenerativeAI(model=model, temperature=temperature)
 
 
 def search_arxiv(topic: str, max_results: int, model: str) -> ArxivSearchResult:
+    from langchain_community.retrievers import ArxivRetriever
+    from langchain_core.output_parsers import StrOutputParser
+    from langchain_core.prompts import ChatPromptTemplate
+
     load_local_env()
     require_google_key()
 
+    query_prompt = ChatPromptTemplate.from_messages(
+        [
+            (
+                "system",
+                "You write concise arXiv search queries. Return only the query text.",
+            ),
+            (
+                "human",
+                "Create an arXiv search query for this research topic:\n\n{topic}",
+            ),
+        ]
+    )
+    summary_prompt = ChatPromptTemplate.from_messages(
+        [
+            (
+                "system",
+                "You are a research assistant. Summarize arXiv search results clearly "
+                "and point out why each paper may be relevant.",
+            ),
+            (
+                "human",
+                "User topic:\n{topic}\n\n"
+                "arXiv search query:\n{query}\n\n"
+                "Papers:\n{papers}\n\n"
+                "Return a short ranked list. For each paper include title, authors, "
+                "year/date if available, arXiv link if available, and a relevance note.",
+            ),
+        ]
+    )
+
     llm = build_llm(model=model, temperature=0)
-    query_chain = QUERY_PROMPT | llm | StrOutputParser()
+    query_chain = query_prompt | llm | StrOutputParser()
     query = query_chain.invoke({"topic": topic}).strip()
 
     retriever = ArxivRetriever(
@@ -172,7 +199,7 @@ def search_arxiv(topic: str, max_results: int, model: str) -> ArxivSearchResult:
             summary=f"No arXiv papers found for query: {query}",
         )
 
-    summary_chain = SUMMARY_PROMPT | llm | StrOutputParser()
+    summary_chain = summary_prompt | llm | StrOutputParser()
     summary = summary_chain.invoke(
         {
             "topic": topic,
@@ -183,7 +210,7 @@ def search_arxiv(topic: str, max_results: int, model: str) -> ArxivSearchResult:
     return ArxivSearchResult(topic=topic, query=query, docs=docs, summary=summary)
 
 
-def choose_papers_interactive(docs: list[Document]) -> set[int]:
+def choose_papers_interactive(docs: list["Document"]) -> set[int]:
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         return choose_papers_by_number(docs)
 
@@ -237,7 +264,7 @@ def choose_papers_interactive(docs: list[Document]) -> set[int]:
         return choose_papers_by_number(docs)
 
 
-def choose_papers_by_number(docs: list[Document]) -> set[int]:
+def choose_papers_by_number(docs: list["Document"]) -> set[int]:
     print("\nSelect papers to download by number, separated by commas.")
     print("Leave empty to skip downloading.\n")
     for index, doc in enumerate(docs, start=1):
@@ -263,7 +290,7 @@ def choose_papers_by_number(docs: list[Document]) -> set[int]:
 
 
 def write_search_markdown(
-    output_dir: Path, result: ArxivSearchResult, selected_docs: list[Document]
+    output_dir: Path, result: ArxivSearchResult, selected_docs: list["Document"]
 ) -> None:
     lines = [
         "# arXiv Search",
@@ -298,7 +325,7 @@ def write_search_markdown(
     (output_dir / "search_prompt.md").write_text("\n".join(lines), encoding="utf-8")
 
 
-def download_pdf(doc: Document, output_dir: Path, index: int) -> Path:
+def download_pdf(doc: "Document", output_dir: Path, index: int) -> Path:
     pdf_url = paper_pdf_url(doc)
     if not pdf_url:
         raise ValueError(f"No PDF URL found for {paper_title(doc)}")
@@ -341,12 +368,14 @@ def download_selected_papers(result: ArxivSearchResult, selected: set[int]) -> P
 def parse_args() -> argparse.Namespace:
     load_local_env()
     parser = argparse.ArgumentParser(
-        description="Search arXiv papers from a user prompt using LangChain and Gemini."
-    )
-    parser.add_argument(
-        "prompt",
-        nargs="*",
-        help="Research topic. If omitted, the program asks interactively.",
+        description=(
+            "Search arXiv papers using LangChain and Gemini. By default the "
+            "program asks for the research prompt interactively."
+        ),
+        epilog=(
+            'Headless example: python arxiv_chatgpt_search.py --prompt '
+            '"diffusion models for medical imaging" --max-results 5'
+        ),
     )
     parser.add_argument(
         "--max-results",
@@ -359,12 +388,25 @@ def parse_args() -> argparse.Namespace:
         default=os.environ.get("GEMINI_MODEL", "gemini-2.5-flash"),
         help="Gemini chat model to use.",
     )
+    parser.add_argument(
+        "--prompt",
+        help="Research topic for headless usage. If omitted, asks interactively.",
+    )
+    parser.add_argument(
+        "--download",
+        choices=("ask", "all", "none"),
+        default="ask",
+        help=(
+            "Download behavior after search: ask opens the paper picker, all "
+            "downloads every result, none downloads nothing."
+        ),
+    )
     return parser.parse_args()
 
 
 def main() -> None:
     args = parse_args()
-    topic = " ".join(args.prompt).strip()
+    topic = (args.prompt or "").strip()
     if not topic:
         topic = input("What research topic should I search on arXiv? ").strip()
 
@@ -377,7 +419,13 @@ def main() -> None:
     if not result.docs:
         return
 
-    selected = choose_papers_interactive(result.docs)
+    if args.download == "all":
+        selected = set(range(len(result.docs)))
+    elif args.download == "none":
+        selected = set()
+    else:
+        selected = choose_papers_interactive(result.docs)
+
     output_dir = download_selected_papers(result, selected)
     if output_dir:
         print(f"\nDone. Files saved in: {output_dir}")
